@@ -84,8 +84,7 @@ async function load(){
       logger: m => { if (m.status && m.progress != null && !running) $('loadmsg').textContent = `文字模型 ${m.status} ${Math.round(m.progress*100)}%`; }
     });
     await ocr.setParameters({
-      tessedit_char_whitelist: 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789-',
-      tessedit_pageseg_mode: '11'
+      tessedit_char_whitelist: 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789-'
     });
     $('go').disabled = false; $('go').textContent = '開啟相機';
     $('loadmsg').textContent = '模型就緒';
