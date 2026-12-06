@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>車牌掃描</title>
+<style>
+:root{--bg:#0b0f14;--ink:#eef3f7;--mute:#8a97a5;--acc:#22e39a;--warn:#ffcc33;--plate:#ffffff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"PingFang TC","Noto Sans TC",sans-serif;overflow:hidden}
+#stage{position:fixed;inset:0;bottom:calc(150px + env(safe-area-inset-bottom));background:#000}
+#cv{width:100%;height:100%;object-fit:contain;display:block}
+#vid{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+#top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 8px) 14px 8px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000c,#0000);z-index:3}
+#status{flex:1;font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#fps{font-size:12px;color:var(--mute)}
+#panel{position:fixed;left:0;right:0;bottom:0;height:calc(150px + env(safe-area-inset-bottom));padding:10px 12px env(safe-area-inset-bottom);background:#111821;border-top:1px solid #223;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;gap:8px}
+button,label.btn{flex:1;min-height:46px;border:0;border-radius:12px;background:#1e2a36;color:var(--ink);font:600 15px/1 inherit;display:flex;align-items:center;justify-content:center;gap:6px}
+button.pri{background:var(--acc);color:#04130c}
+button:disabled{opacity:.4}
+#hist{flex:1;display:flex;gap:8px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:4px}
+#hist:empty::before{content:"辨識到的車牌會出現在這裡（點一下可複製）";color:var(--mute);font-size:13px;align-self:center}
+.chip{flex:none;scroll-snap-align:start;background:#fff;color:#111;border:2px solid #111;border-radius:6px;padding:4px 10px;font:700 20px/1.1 "DIN Alternate","Arial Narrow",sans-serif;letter-spacing:1px;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.chip small{font:11px/1 -apple-system,sans-serif;color:#666;letter-spacing:0}
+#start{position:fixed;inset:0;z-index:5;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center}
+#start h1{margin:0;font-size:34px}
+#start p{margin:0;color:var(--mute);max-width:320px}
+#start .plate{background:#fff;color:#111;border:3px solid #111;border-radius:8px;padding:6px 18px;font:800 40px/1 "DIN Alternate","Arial Narrow",sans-serif;letter-spacing:2px}
+#go{flex:none;width:240px;min-height:54px;font-size:18px}
+#toast{position:fixed;left:50%;top:40%;transform:translateX(-50%);background:#000d;padding:10px 16px;border-radius:10px;opacity:0;transition:opacity .2s;z-index:6;pointer-events:none}
+#toast.on{opacity:1}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<div id="start">
+  <div class="plate">ABC-1234</div>
+  <h1>車牌掃描</h1>
+  <p>用手機後鏡頭對準車子，會自動框出車輛並讀出車牌。全部在手機上運算，不會上傳照片。</p>
+  <button id="go" class="pri" disabled>載入模型中…</button>
+  <p id="loadmsg" style="font-size:13px">第一次開啟要下載約 10 MB 模型</p>
+</div>
+
+<div id="top"><div id="status">準備中</div><div id="fps"></div></div>
+<div id="stage"><canvas id="cv"></canvas><video id="vid" playsinline muted autoplay></video></div>
+
+<div id="panel">
+  <div class="row">
+    <button id="pause">⏸ 暫停</button>
+    <button id="snap" class="pri">📸 定格精準辨識</button>
+    <label class="btn" for="file">🖼 選照片</label>
+    <input type="file" id="file" accept="image/*">
+  </div>
+  <div id="hist"></div>
+</div>
+<div id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d'), vid = $('vid');
+const VEH = new Set(['car','truck','bus','motorcycle']);
+const NAME = {car:'汽車',truck:'貨車',bus:'公車',motorcycle:'機車'};
+let model = null, ocr = null, running = false, paused = false, ocrBusy = false;
+let tracks = [], nextId = 1, still = null; // still = 定格的畫面 canvas
+const seen = new Map(); // plate -> time
+
+const status = t => $('status').textContent = t;
+const toast = t => { const e = $('toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => e.classList.remove('on'), 1400); };
+
+/* ---------- 載入模型 ---------- */
+async function load(){
+  try{
+    $('loadmsg').textContent = '載入車輛偵測模型…';
+    model = await cocoSsd.load({base:'lite_mobilenet_v2'});
+    $('loadmsg').textContent = '載入文字辨識模型…';
+    ocr = await Tesseract.createWorker('eng', 1, {
+      logger: m => { if (m.status && m.progress != null && !running) $('loadmsg').textContent = `文字模型 ${m.status} ${Math.round(m.progress*100)}%`; }
+    });
+    await ocr.setParameters({
+      tessedit_char_whitelist: 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789-',
+      tessedit_pageseg_mode: '11'
+    });
+    $('go').disabled = false; $('go').textContent = '開啟相機';
+    $('loadmsg').textContent = '模型就緒';
+  }catch(e){
+    $('loadmsg').textContent = '模型載入失敗：' + e.message + '（請確認網路後重新整理）';
+  }
+}
+load();
+
+/* ---------- 相機 ---------- */
+$('go').onclick = async () => {
+  try{
+    const s = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}});
+    vid.srcObject = s; await vid.play();
+    $('start').style.display = 'none';
+    running = true; status('掃描中，對準車輛'); loop();
+  }catch(e){
+    $('start').style.display = 'none';
+    status('無法開相機（' + e.name + '），可用「選照片」');
+    toast('相機無法開啟，請確認是用 Safari 透過 https 開啟並允許相機');
+  }
+};
+
+$('pause').onclick = () => {
+  paused = !paused; still = null;
+  $('pause').textContent = paused ? '▶ 繼續' : '⏸ 暫停';
+  status(paused ? '已暫停' : '掃描中');
+  if (!paused) loop();
+};
+
+/* ---------- 主迴圈 ---------- */
+let lastT = performance.now(), frames = 0;
+async function loop(){
+  if (!running || paused || still) return;
+  if (vid.readyState >= 2){
+    const w = vid.videoWidth, h = vid.videoHeight;
+    if (cv.width !== w) { cv.width = w; cv.height = h; }
+    ctx.drawImage(vid, 0, 0, w, h);
+    const preds = await model.detect(cv, 10, 0.4);
+    updateTracks(preds.filter(p => VEH.has(p.class)), w, h);
+    draw();
+    if (!ocrBusy) scheduleOcr(cv, false);
+    frames++; const now = performance.now();
+    if (now - lastT > 1000){ $('fps').textContent = frames + ' fps'; frames = 0; lastT = now; }
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ---------- 追蹤 ---------- */
+const iou = (a, b) => {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[0]+a[2], b[0]+b[2]), y2 = Math.min(a[1]+a[3], b[1]+b[3]);
+  const i = Math.max(0, x2-x1) * Math.max(0, y2-y1);
+  return i / (a[2]*a[3] + b[2]*b[3] - i || 1);
+};
+function updateTracks(dets, w, h){
+  const now = performance.now();
+  for (const d of dets){
+    let best = null, bv = 0.3;
+    for (const t of tracks){ const v = iou(t.box, d.bbox); if (v > bv){ bv = v; best = t; } }
+    if (best){ best.box = d.bbox.map((v,i) => best.box[i]*0.4 + v*0.6); best.cls = d.class; best.seen = now; best.score = d.score; }
+    else tracks.push({id:nextId++, box:d.bbox, cls:d.class, score:d.score, seen:now, votes:{}, plate:null, pbox:null, ocrAt:0});
+  }
+  tracks = tracks.filter(t => now - t.seen < 700);
+  // 沒有偵測到車但很靠近車牌時，用畫面中央區域當「虛擬目標」
+  if (!dets.length){
+    let c = tracks.find(t => t.cls === 'center');
+    if (!c){ c = {id:nextId++, cls:'center', votes:{}, plate:null, pbox:null, ocrAt:0}; tracks.push(c); }
+    c.box = [w*0.1, h*0.3, w*0.8, h*0.4]; c.seen = now;
+  } else tracks = tracks.filter(t => t.cls !== 'center');
+}
+
+/* ---------- 繪圖 ---------- */
+function draw(){
+  const s = Math.max(cv.width, cv.height) / 640;
+  for (const t of tracks){
+    const [x,y,w,h] = t.box, isC = t.cls === 'center';
+    ctx.lineWidth = 3*s;
+    ctx.strokeStyle = isC ? 'rgba(255,255,255,.35)' : (t.plate ? '#22e39a' : '#ffcc33');
+    ctx.setLineDash(isC ? [10*s, 8*s] : []);
+    ctx.strokeRect(x, y, w, h); ctx.setLineDash([]);
+    if (!isC){
+      ctx.font = `600 ${13*s}px -apple-system,sans-serif`;
+      const lab = `${NAME[t.cls]||t.cls} ${Math.round(t.score*100)}%`;
+      ctx.fillStyle = ctx.strokeStyle; ctx.fillRect(x, y - 18*s, ctx.measureText(lab).width + 10*s, 18*s);
+      ctx.fillStyle = '#04130c'; ctx.fillText(lab, x + 5*s, y - 5*s);
+    }
+    if (t.pbox){
+      const [px,py,pw,ph] = [x + t.pbox[0]*w, y + t.pbox[1]*h, t.pbox[2]*w, t.pbox[3]*h];
+      ctx.strokeStyle = '#ff3b6b'; ctx.lineWidth = 2.5*s; ctx.strokeRect(px, py, pw, ph);
+    }
+    if (t.plate){
+      ctx.font = `800 ${26*s}px "DIN Alternate","Arial Narrow",sans-serif`;
+      const tw = ctx.measureText(t.plate).width + 20*s, th = 36*s;
+      const bx = Math.min(Math.max(0, x + w/2 - tw/2), cv.width - tw), by = Math.max(0, y + (isC ? -th - 6*s : 6*s));
+      ctx.fillStyle = '#fff'; ctx.fillRect(bx, by, tw, th);
+      ctx.strokeStyle = '#111'; ctx.lineWidth = 3*s; ctx.strokeRect(bx, by, tw, th);
+      ctx.fillStyle = '#111'; ctx.fillText(t.plate, bx + 10*s, by + 27*s);
+    }
+  }
+}
+
+/* ---------- 車牌格式比對（台灣） ---------- */
+const TPL = ['LLL-DDDD','LL-DDDD','DDDD-LL','LLL-DDD','DDD-LLL','LL-DDD','DD-LLL'];
+const toD = {O:'0',D:'0',Q:'0',B:'8',S:'5',Z:'2',G:'6',A:'4',T:'7',L:'1',I:'1'};
+const toL = {'0':'D','8':'B','5':'S','2':'Z','6':'G','4':'A','7':'T','1':'T'};
+function fitPlate(raw){
+  const s = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let best = null;
+  for (const tp of TPL){
+    const pat = tp.replace('-', '');
+    if (pat.length !== s.length) continue;
+    let out = '', fix = 0, ok = true;
+    for (let i = 0; i < s.length; i++){
+      const c = s[i], want = pat[i];
+      if (want === 'D'){ if (/\d/.test(c)) out += c; else if (toD[c]){ out += toD[c]; fix++; } else { ok = false; break; } }
+      else { if (/[A-Z]/.test(c)) out += c; else if (toL[c]){ out += toL[c]; fix++; } else { ok = false; break; } }
+    }
+    if (!ok || fix > 1) continue;
+    const d = tp.indexOf('-'), txt = out.slice(0, d) + '-' + out.slice(d);
+    if (!best || fix < best.fix) best = {txt, fix};
+  }
+  return best;
+}
+function findPlate(data){
+  const words = (data.words || []).filter(w => w.text && w.confidence > 30);
+  const cands = [];
+  for (let i = 0; i < words.length; i++){
+    for (let n = 1; n <= 3 && i + n <= words.length; n++){
+      const grp = words.slice(i, i + n);
+      if (n > 1 && grp.some((g, k) => k && Math.abs(g.bbox.y0 - grp[0].bbox.y0) > (grp[0].bbox.y1 - grp[0].bbox.y0))) break;
+      const f = fitPlate(grp.map(g => g.text).join(''));
+      if (!f) continue;
+      const conf = grp.reduce((a, g) => a + g.confidence, 0) / n - f.fix * 15;
+      const b = {x0:Math.min(...grp.map(g=>g.bbox.x0)), y0:Math.min(...grp.map(g=>g.bbox.y0)), x1:Math.max(...grp.map(g=>g.bbox.x1)), y1:Math.max(...grp.map(g=>g.bbox.y1))};
+      cands.push({txt:f.txt, conf, b});
+    }
+  }
+  cands.sort((a, b) => b.conf - a.conf);
+  return cands[0] && cands[0].conf > 50 ? cands[0] : null;
+}
+
+/* ---------- OCR ---------- */
+const work = document.createElement('canvas'), wctx = work.getContext('2d', {willReadFrequently:true});
+function prep(src, rx, ry, rw, rh, target){
+  const sc = Math.min(3, Math.max(1, target / rw));
+  work.width = Math.round(rw * sc); work.height = Math.round(rh * sc);
+  wctx.imageSmoothingEnabled = true;
+  wctx.drawImage(src, rx, ry, rw, rh, 0, 0, work.width, work.height);
+  const im = wctx.getImageData(0, 0, work.width, work.height), d = im.data;
+  let mn = 255, mx = 0;
+  for (let i = 0; i < d.length; i += 4){ const g = d[i]*.3 + d[i+1]*.59 + d[i+2]*.11; d[i] = g; if (g < mn) mn = g; if (g > mx) mx = g; }
+  const k = 255 / Math.max(1, mx - mn);
+  for (let i = 0; i < d.length; i += 4){ const g = (d[i] - mn) * k; d[i] = d[i+1] = d[i+2] = g; }
+  wctx.putImageData(im, 0, 0);
+  return sc;
+}
+async function scheduleOcr(src, precise){
+  const now = performance.now();
+  const pool = tracks.filter(t => precise || now - t.ocrAt > 600);
+  if (!pool.length) return;
+  pool.sort((a, b) => (maxVote(a) - maxVote(b)) || (b.box[2]*b.box[3] - a.box[2]*a.box[3]));
+  const list = precise ? pool : [pool[0]];
+  ocrBusy = true;
+  try{
+    for (const t of list){
+      t.ocrAt = now;
+      const [x, y, w, h] = t.box, isC = t.cls === 'center';
+      const ry = isC ? y : y + h * 0.3, rh = isC ? h : h * 0.72;
+      const rx = Math.max(0, x - w*0.03), rw = Math.min(src.width - rx, w * 1.06);
+      const ryc = Math.max(0, ry), rhc = Math.min(src.height - ryc, rh);
+      if (rw < 20 || rhc < 10) continue;
+      const sc = prep(src, rx, ryc, rw, rhc, precise ? 1400 : 900);
+      const { data } = await ocr.recognize(work);
+      const p = findPlate(data);
+      if (p && tracks.includes(t)){
+        t.votes[p.txt] = (t.votes[p.txt] || 0) + (precise ? 3 : 1);
+        t.plate = Object.entries(t.votes).sort((a, b) => b[1] - a[1])[0][0];
+        const [bx, by, bw, bh] = t.box;
+        t.pbox = [(rx + p.b.x0/sc - bx)/bw, (ryc + p.b.y0/sc - by)/bh, (p.b.x1 - p.b.x0)/sc/bw, (p.b.y1 - p.b.y0)/sc/bh];
+        if (t.votes[t.plate] >= 2 || precise) addHist(t.plate);
+      }
+    }
+  }catch(e){ console.warn(e); }
+  ocrBusy = false;
+}
+const maxVote = t => Math.max(0, ...Object.values(t.votes));
+
+/* ---------- 紀錄 ---------- */
+function addHist(p){
+  const last = seen.get(p), now = Date.now();
+  seen.set(p, now);
+  if (last && now - last < 30000) return;
+  if (last) [...$('hist').children].forEach(c => { if (c.dataset.p === p) c.remove(); });
+  const c = document.createElement('div'); c.className = 'chip'; c.dataset.p = p;
+  const tm = new Date().toLocaleTimeString('zh-TW', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
+  c.innerHTML = `<span></span><small>${tm}</small>`; c.firstChild.textContent = p;
+  c.onclick = () => navigator.clipboard.writeText(p).then(() => toast('已複製 ' + p), () => toast(p));
+  $('hist').prepend(c);
+  if (navigator.vibrate) navigator.vibrate(40);
+}
+
+/* ---------- 定格 / 照片：較慢但較準 ---------- */
+async function analyzeStill(img){
+  still = img; running = !!vid.srcObject;
+  cv.width = img.width; cv.height = img.height; ctx.drawImage(img, 0, 0);
+  status('精準辨識中…'); $('snap').disabled = true;
+  tracks = [];
+  const preds = await model.detect(cv, 10, 0.35);
+  updateTracks(preds.filter(p => VEH.has(p.class)), img.width, img.height);
+  if (preds.some(p => VEH.has(p.class))) tracks = tracks.filter(t => t.cls !== 'center');
+  else tracks[0].box = [0, 0, img.width, img.height];
+  ctx.drawImage(img, 0, 0); draw();
+  while (ocrBusy) await new Promise(r => setTimeout(r, 50));
+  await scheduleOcr(img, true);
+  ctx.drawImage(img, 0, 0); draw();
+  const n = tracks.filter(t => t.plate).length;
+  status(n ? `找到 ${n} 個車牌` : '沒讀到車牌，試著靠近一點、正對車牌');
+  $('snap').disabled = false;
+  $('pause').textContent = '▶ 繼續'; paused = true;
+}
+$('snap').onclick = () => {
+  if (!vid.srcObject || vid.readyState < 2){ $('file').click(); return; }
+  const c = document.createElement('canvas'); c.width = vid.videoWidth; c.height = vid.videoHeight;
+  c.getContext('2d').drawImage(vid, 0, 0); analyzeStill(c);
+};
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image();
+  im.onload = () => {
+    const sc = Math.min(1, 1920 / Math.max(im.width, im.height));
+    const c = document.createElement('canvas'); c.width = Math.round(im.width*sc); c.height = Math.round(im.height*sc);
+    c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+    $('start').style.display = 'none'; analyzeStill(c); URL.revokeObjectURL(im.src);
+  };
+  im.src = URL.createObjectURL(f); e.target.value = '';
+};
+}
+</script>
+</body>
+</html>
