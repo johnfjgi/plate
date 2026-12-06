@@ -84,7 +84,8 @@ async function load(){
       logger: m => { if (m.status && m.progress != null && !running) $('loadmsg').textContent = `文字模型 ${m.status} ${Math.round(m.progress*100)}%`; }
     });
     await ocr.setParameters({
-      tessedit_char_whitelist: 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789-'
+      tessedit_char_whitelist: 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789-',
+      tessedit_pageseg_mode: '7'
     });
     $('go').disabled = false; $('go').textContent = '開啟相機';
     $('loadmsg').textContent = '模型就緒';
@@ -97,7 +98,7 @@ load();
 /* ---------- 相機 ---------- */
 $('go').onclick = async () => {
   try{
-    const s = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}});
+    const s = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080}}});
     vid.srcObject = s; await vid.play();
     $('start').style.display = 'none';
     running = true; status('掃描中，對準車輛'); loop();
@@ -188,7 +189,7 @@ function draw(){
 }
 
 /* ---------- 車牌格式比對（台灣） ---------- */
-const TPL = ['LLL-DDDD','LL-DDDD','DDDD-LL','LLL-DDD','DDD-LLL','LL-DDD','DD-LLL'];
+const TPL = ['LLL-DDDD','LL-DDDD','DDDD-LL','LLL-DDD','DDD-LLL'];
 const toD = {O:'0',D:'0',Q:'0',B:'8',S:'5',Z:'2',G:'6',A:'4',T:'7',L:'1',I:'1'};
 const toL = {'0':'D','8':'B','5':'S','2':'Z','6':'G','4':'A','7':'T','1':'T'};
 function fitPlate(raw){
@@ -227,24 +228,90 @@ function findPlate(data){
   return cands[0] && cands[0].conf > 50 ? cands[0] : null;
 }
 
-/* ---------- OCR ---------- */
-const work = document.createElement('canvas'), wctx = work.getContext('2d', {willReadFrequently:true});
-function prep(src, rx, ry, rw, rh, target){
-  const sc = Math.min(3, Math.max(1, target / rw));
-  work.width = Math.round(rw * sc); work.height = Math.round(rh * sc);
-  wctx.imageSmoothingEnabled = true;
-  wctx.drawImage(src, rx, ry, rw, rh, 0, 0, work.width, work.height);
-  const im = wctx.getImageData(0, 0, work.width, work.height), d = im.data;
-  let mn = 255, mx = 0;
-  for (let i = 0; i < d.length; i += 4){ const g = d[i]*.3 + d[i+1]*.59 + d[i+2]*.11; d[i] = g; if (g < mn) mn = g; if (g > mx) mx = g; }
-  const k = 255 / Math.max(1, mx - mn);
-  for (let i = 0; i < d.length; i += 4){ const g = (d[i] - mn) * k; d[i] = d[i+1] = d[i+2] = g; }
-  wctx.putImageData(im, 0, 0);
-  return sc;
+/* ---------- 找車牌位置：垂直邊緣密集、上下乾淨的橫向長方形 ---------- */
+const sm = document.createElement('canvas'), sctx = sm.getContext('2d', {willReadFrequently:true});
+function findRegions(src, rx, ry, rw, rh, W, topN){
+  const H = Math.max(20, Math.round(rh * W / rw));
+  sm.width = W; sm.height = H;
+  sctx.drawImage(src, rx, ry, rw, rh, 0, 0, W, H);
+  const d = sctx.getImageData(0, 0, W, H).data, g = new Float32Array(W*H);
+  for (let i = 0; i < W*H; i++) g[i] = d[i*4]*.3 + d[i*4+1]*.59 + d[i*4+2]*.11;
+  const W1 = W + 1, E = new Int32Array(W1*(H+1)), B = new Float64Array(W1*(H+1));
+  for (let y = 0; y < H; y++){
+    let re = 0, rb = 0;
+    for (let x = 0; x < W; x++){
+      const i = y*W + x;
+      re += (x > 0 && x < W-1 && Math.abs(g[i+1] - g[i-1]) > 38) ? 1 : 0;
+      rb += g[i];
+      E[(y+1)*W1 + x+1] = E[y*W1 + x+1] + re;
+      B[(y+1)*W1 + x+1] = B[y*W1 + x+1] + rb;
+    }
+  }
+  const S = (A, x0, y0, x1, y1) => A[y1*W1+x1] - A[y0*W1+x1] - A[y1*W1+x0] + A[y0*W1+x0];
+  const mAll = S(B, 0, 0, W, H) / (W*H);
+  const c = [];
+  for (const fw of [0.09, 0.12, 0.16, 0.21, 0.27, 0.35, 0.45]){
+    const pw = Math.round(W * fw);
+    for (const ar of [1.9, 2.5, 3.2]){
+      const ph = Math.max(6, Math.round(pw / ar)); if (ph * 2 > H) continue;
+      const m = Math.max(2, Math.round(ph * 0.5)), st = Math.max(2, Math.round(ph / 4));
+      for (let y = m; y + ph + m <= H; y += st){
+        for (let x = 0; x + pw <= W; x += st){
+          const a = pw*ph, inD = S(E, x, y, x+pw, y+ph) / a;
+          if (inD < 0.14) continue;
+          const ring = (S(E, x, y-m, x+pw, y) + S(E, x, y+ph, x+pw, y+ph+m)) / (2*pw*m);
+          const mb = S(B, x, y, x+pw, y+ph) / a;
+          const sc = inD - 0.9*ring + 0.12*(mb - mAll)/255;
+          if (sc > 0.08) c.push({x, y, w:pw, h:ph, sc});
+        }
+      }
+    }
+  }
+  c.sort((p, q) => q.sc - p.sc);
+  const keep = [];
+  for (const r of c){
+    if (keep.every(k => iou([k.x,k.y,k.w,k.h], [r.x,r.y,r.w,r.h]) < 0.15)) keep.push(r);
+    if (keep.length >= topN) break;
+  }
+  const k = rw / W;
+  return keep.map(r => [rx + r.x*k, ry + r.y*k, r.w*k, r.h*k]);
 }
+
+/* ---------- 讀單一車牌區塊 ---------- */
+const work = document.createElement('canvas'), wctx = work.getContext('2d', {willReadFrequently:true});
+function prep(src, x, y, w, h){
+  const px = w * 0.08, py = h * 0.22;
+  const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
+  const w0 = Math.min(src.width - x0, w + 2*px), h0 = Math.min(src.height - y0, h + 2*py);
+  const sc = Math.min(6, 130 / h0);
+  work.width = Math.max(1, Math.round(w0 * sc)); work.height = Math.max(1, Math.round(h0 * sc));
+  wctx.imageSmoothingEnabled = true; wctx.imageSmoothingQuality = 'high';
+  wctx.drawImage(src, x0, y0, w0, h0, 0, 0, work.width, work.height);
+  const im = wctx.getImageData(0, 0, work.width, work.height), d = im.data, hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4){ const v = (d[i]*.3 + d[i+1]*.59 + d[i+2]*.11) | 0; d[i] = v; hist[v]++; }
+  const n = d.length / 4; let lo = 0, hi = 255, acc = 0;
+  for (; lo < 255 && (acc += hist[lo]) < n*0.03; lo++);
+  acc = 0; for (; hi > 0 && (acc += hist[hi]) < n*0.03; hi--);
+  const k = 255 / Math.max(1, hi - lo);
+  for (let i = 0; i < d.length; i += 4){ const v = Math.max(0, Math.min(255, (d[i] - lo) * k)); d[i] = d[i+1] = d[i+2] = v; }
+  wctx.putImageData(im, 0, 0);
+  return [x0, y0, w0, h0];
+}
+function readText(data){
+  const s = (data.text || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let best = null;
+  for (const L of [7, 6]) for (let i = 0; i + L <= s.length; i++){
+    const f = fitPlate(s.slice(i, i + L));
+    if (f && (!best || f.fix < best.fix || (f.fix === best.fix && L > best.L))) best = {...f, L};
+  }
+  if (!best) return null;
+  const conf = (data.confidence || 0) - best.fix * 15 - (s.length - best.L) * 8;
+  return conf > 45 ? {txt: best.txt, conf} : null;
+}
+
 async function scheduleOcr(src, precise){
   const now = performance.now();
-  const pool = tracks.filter(t => precise || now - t.ocrAt > 600);
+  const pool = tracks.filter(t => precise || now - t.ocrAt > 400);
   if (!pool.length) return;
   pool.sort((a, b) => (maxVote(a) - maxVote(b)) || (b.box[2]*b.box[3] - a.box[2]*a.box[3]));
   const list = precise ? pool : [pool[0]];
@@ -253,24 +320,30 @@ async function scheduleOcr(src, precise){
     for (const t of list){
       t.ocrAt = now;
       const [x, y, w, h] = t.box, isC = t.cls === 'center';
-      const ry = isC ? y : y + h * 0.3, rh = isC ? h : h * 0.72;
-      const rx = Math.max(0, x - w*0.03), rw = Math.min(src.width - rx, w * 1.06);
-      const ryc = Math.max(0, ry), rhc = Math.min(src.height - ryc, rh);
-      if (rw < 20 || rhc < 10) continue;
-      const sc = prep(src, rx, ryc, rw, rhc, precise ? 1400 : 900);
-      const { data } = await ocr.recognize(work);
-      const p = findPlate(data);
-      if (p && tracks.includes(t)){
-        t.votes[p.txt] = (t.votes[p.txt] || 0) + (precise ? 3 : 1);
+      const ry = Math.max(0, isC ? y : y + h * 0.25), rh = Math.min(src.height - ry, isC ? h : h * 0.8);
+      const rx = Math.max(0, x), rw = Math.min(src.width - rx, w);
+      if (rw < 30 || rh < 15) continue;
+      const regs = findRegions(src, rx, ry, rw, rh, precise ? 480 : 320, precise ? 8 : 4);
+      let best = null;
+      for (const r of regs){
+        const box = prep(src, ...r);
+        const { data } = await ocr.recognize(work);
+        const p = readText(data);
+        if (p && (!best || p.conf > best.conf)) best = {...p, r};
+        if (best && best.conf > 80) break;
+      }
+      if (best && tracks.includes(t)){
+        t.votes[best.txt] = (t.votes[best.txt] || 0) + (precise ? 3 : 1);
         t.plate = Object.entries(t.votes).sort((a, b) => b[1] - a[1])[0][0];
-        const [bx, by, bw, bh] = t.box;
-        t.pbox = [(rx + p.b.x0/sc - bx)/bw, (ryc + p.b.y0/sc - by)/bh, (p.b.x1 - p.b.x0)/sc/bw, (p.b.y1 - p.b.y0)/sc/bh];
+        const [bx, by, bw, bh] = t.box, r = best.r;
+        t.pbox = [(r[0]-bx)/bw, (r[1]-by)/bh, r[2]/bw, r[3]/bh];
         if (t.votes[t.plate] >= 2 || precise) addHist(t.plate);
       }
     }
   }catch(e){ console.warn(e); }
   ocrBusy = false;
 }
+window.__plate = {findRegions, prep, readText, work};
 const maxVote = t => Math.max(0, ...Object.values(t.votes));
 
 /* ---------- 紀錄 ---------- */
